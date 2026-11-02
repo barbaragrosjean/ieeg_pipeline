@@ -277,7 +277,6 @@ def _analysis(session):
         return session
     return AnalysisData(session, {'broadband': session.data}, metadata=deepcopy(session.metadata))
 
-
 def broadband(session, config):
     """Return unchanged voltage or independently bandpass each selected band."""
     from scipy.signal import butter, sosfiltfilt
@@ -302,7 +301,6 @@ def broadband(session, config):
     metadata['bandpass'] = {'limits_hz': definitions, 'order': config.FILTER_ORDER,
                            'phase': 'zero', 'design': 'Butterworth SOS'}
     return replace(result, bands=bands, metadata=metadata)
-
 
 def _power_parameters(config, sfreq):
     selected = config.POWER_BANDS if config.POWER_BANDS is not None else config.FREQ_BAND
@@ -333,7 +331,6 @@ def _power_parameters(config, sfreq):
             raise ValueError('Morlet cycles must be finite and positive')
         parameters[name] = (freqs, cycles, weights / weights.sum())
     return parameters
-
 
 def power(session, config):
     """Linear Morlet power, frequency-averaged per band; no trial averaging."""
@@ -373,7 +370,6 @@ def power(session, config):
                     analysis_units='uV^2 (wavelet power; not PSD)', wavelet_margin_seconds=support,
                     power_computed_on_epochs=result.times is not None)
     return replace(result, bands=bands, representation='power', metadata=metadata)
-
 
 def epoch(session, config):
     """Extract padded windows within acquisition segments; preserve event indices."""
@@ -418,7 +414,6 @@ def epoch(session, config):
     metadata['epoch'] = {'tmin': lo, 'tmax': hi, 'padding': padding}
     return replace(result, bands={name: np.stack(x) for name, x in bands.items()},
                    times=times, trials=trials, drop_log=dropped, metadata=metadata)
-
 
 def reject_bad_epochs(session, config):
     """Reject whole padded trials from BAD annotations or explicit review CSVs."""
@@ -466,7 +461,6 @@ def reject_bad_epochs(session, config):
                                    'review_decisions': decisions, 'window': 'padded epoch'}
     return replace(result, bands={name: x[keep] for name, x in result.bands.items()},
                    trials=[result.trials[i] for i in keep], drop_log=dropped, metadata=metadata)
-
 
 def crop_normalize(session, config):
     """Optional per-trial baseline normalization, then remove analysis margins."""
@@ -527,16 +521,12 @@ def crop_normalize(session, config):
         metadata['analysis_units'] = {'zscore': 'dimensionless', 'ratio': 'dimensionless', 'percent': '%', 'db': 'dB'}[method]
     return replace(result, bands=bands, times=result.times[crop], metadata=metadata)
 
-
-remove_bad_channels = remove_bad
-epoching = epoch
-
 def run_preprocess(config, session=None, *, save=True):
     """Execute configured steps in order, then save band archives and shared metadata."""
     handlers = {'preprocess': preprocess, 'gross_channel_removal': gross_channel_removal,
                 'bipolar_reference': bipolar_reference, 'epilepsy_removal': epilepsy_removal,
-                'remove_bad': remove_bad, 'remove_bad_channels': remove_bad_channels,
-                'broadband': broadband, 'power': power, 'epoch': epoch, 'epoching': epoch,
+                'remove_bad': remove_bad,
+                'broadband': broadband, 'power': power, 'epoch': epoch,
                 'reject_bad_epochs': reject_bad_epochs, 'crop_normalize': crop_normalize}
     steps = list(config.preproc_pipeline)
     for step in steps:
@@ -550,7 +540,7 @@ def run_preprocess(config, session=None, *, save=True):
         analysis_started |= step not in continuous
         if step == 'crop_normalize' and index != len(steps) - 1:
             raise ValueError('crop_normalize must be the final step')
-    if any(step in steps for step in ('epoch', 'epoching')) and steps[-1] != 'crop_normalize':
+    if any(step in steps for step in ('epoch')) and steps[-1] != 'crop_normalize':
         raise ValueError('Epoched pipelines must end with crop_normalize')
     if session is None:
         session, config = load_data(config)

@@ -8,6 +8,7 @@ from matplotlib.colors import LinearSegmentedColormap
 # Paths
 PROJECT_PATH = "."  # Relative to this configuration file
 OUT_PATH = "outs"  # Relative to PROJECT_PATH
+PATH_TO_SRC = "/Users/au800921/Documents/Projects/ieeg_pipeline"
 data_format = None  # "bids" or "ncs"
 DATA_PATH = None  # BIDS root or NCS directory, relative to PROJECT_PATH
 BIDS_ENTITIES = {}  # e.g. {"subject": "01", "session": "01", "run": "01"}
@@ -29,15 +30,23 @@ FREQS = []
 BWIDTH = []
 
 # Preproc pipline
-preproc_pipeline = [
-    'preprocess',
-    'remove_bad_channels',
-    'bipolar_reference',
-    'broadband',  # Voltage: None or selected SIGNAL_BANDS
-    'epoch',
-    'reject_bad_epochs',
-    'crop_normalize',
-]
+'''
+Select the stpes among :
+-'preprocess'
+-'gross_channel_removal'
+-'bipolar_reference'
+-'epilepsy_removal'
+-'remove_bad'
+-'broadband'
+-'power'
+-'epoch'
+-'reject_bad_epochs'
+-'crop_normalize'
+'''
+
+ 
+preproc_pipeline = []
+
 # For power: omit broadband and insert power after reject_bad_epochs.
 # Optional channel-review stages must precede remove_bad_channels.
 SIGNAL_BANDS = None  # None: full voltage; otherwise names in FREQ_BAND_DICT
