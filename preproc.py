@@ -147,7 +147,6 @@ def preprocess(session, config):
     }
     return result
 
-
 def read_exclusions(path, criteria=None):
     """Read name,criterion CSVs; also accept LB name-only or electrode,label CSVs."""
     with Path(path).open(newline='', encoding='utf-8-sig') as stream:
@@ -170,7 +169,6 @@ def read_exclusions(path, criteria=None):
                 records.append({'name': name, 'criterion': reason})
     return records
 
-
 def _write_exclusions(path, rows):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,7 +177,6 @@ def _write_exclusions(path, rows):
         writer.writeheader()
         writer.writerows(rows)
     return path
-
 
 def _review_channel(session, index, criterion):
     """Plot one proposed channel; show at most 10,000 display samples per segment."""
@@ -200,7 +197,6 @@ def _review_channel(session, index, criterion):
                 return decision == 'y'
     finally:
         plt.close(figure)
-
 
 def gross_channel_removal(session, config):
     """Export confirmed GMNUM variance/exact-zero exclusions; never alter signals."""
@@ -226,7 +222,6 @@ def gross_channel_removal(session, config):
     _write_exclusions(path, rows)
     return {'csv': path, 'decisions': decisions, 'mode': mode, 'threshold': threshold}
 
-
 def epilepsy_removal(session, config):
     """Export supplied epilepsy-channel decisions; this is not an IED detector."""
     source = getattr(config, 'EPILEPSY_CHANNEL_CSV', None)
@@ -241,7 +236,6 @@ def epilepsy_removal(session, config):
         raise ValueError(f'Epilepsy CSV contains unknown channels: {sorted(unknown)}')
     path = _write_exclusions(output_directory(session, config) / 'epilepsy_exclusions.csv', rows)
     return {'csv': path, 'source': str(source), 'decisions': rows, 'method': 'provided_channel_decisions'}
-
 
 def remove_bad(session, config, path_to_csv=None):
     """Apply CSV exclusions, including source contacts of an existing bipolar pair."""
@@ -277,28 +271,287 @@ def remove_bad(session, config, path_to_csv=None):
                    channel_positions={name: xyz for name, xyz in session.channel_positions.items() if name in names},
                    bad_channels=[name for name in session.bad_channels if name in names], metadata=metadata)
 
-
-# Configuration alias retained for the existing project list.
-bad_removal = remove_bad
+def _analysis(session):
+    from setting import AnalysisData
+    if isinstance(session, AnalysisData):
+        return session
+    return AnalysisData(session, {'broadband': session.data}, metadata=deepcopy(session.metadata))
 
 
 def broadband(session, config):
-    pass
+    """Return unchanged voltage or independently bandpass each selected band."""
+    from scipy.signal import butter, sosfiltfilt
+    result = _analysis(session)
+    if result.times is not None or result.representation != 'voltage':
+        raise ValueError('Apply broadband to continuous voltage before epoching')
+    selected = config.SIGNAL_BANDS
+    if selected is None:
+        return result
+    if not selected or len(set(selected)) != len(selected):
+        raise ValueError('SIGNAL_BANDS must contain distinct band names, or be None')
+    bands, definitions = {}, {}
+    for name in selected:
+        frequencies = np.asarray(config.FREQ_BAND_DICT[name], dtype=float)
+        low, high = float(frequencies.min()), float(frequencies.max())
+        if not 0 < low < high < result.sfreq / 2:
+            raise ValueError(f'Invalid band limits for {name}: {low}, {high}')
+        sos = butter(config.FILTER_ORDER, [low, high], btype='bandpass', fs=result.sfreq, output='sos')
+        bands[name] = [sosfiltfilt(sos, x, axis=-1) for x in result.source.data]
+        definitions[name] = [low, high]
+    metadata = deepcopy(result.metadata)
+    metadata['bandpass'] = {'limits_hz': definitions, 'order': config.FILTER_ORDER,
+                           'phase': 'zero', 'design': 'Butterworth SOS'}
+    return replace(result, bands=bands, metadata=metadata)
+
+
+def _power_parameters(config, sfreq):
+    selected = config.POWER_BANDS if config.POWER_BANDS is not None else config.FREQ_BAND
+    if not selected or len(set(selected)) != len(selected):
+        raise ValueError('Select distinct POWER_BANDS')
+    parameters = {}
+    grid = np.asarray(config.FREQS, dtype=float)
+    widths = np.asarray(config.BWIDTH, dtype=float)
+    if grid.size != widths.size or np.any(widths <= 0) or not np.all(np.isfinite(widths)):
+        raise ValueError('FREQS and positive BWIDTH must have matching lengths')
+    for name in selected:
+        freqs = np.asarray(config.FREQ_BAND_DICT[name], dtype=float)
+        if freqs.ndim != 1 or not freqs.size or not np.all((freqs > 0) & (freqs < sfreq / 2)):
+            raise ValueError(f'Invalid power frequencies for {name}')
+        if grid.size:
+            indices = []
+            for frequency in freqs:
+                matches = np.flatnonzero(np.isclose(grid, frequency))
+                if len(matches) != 1:
+                    raise ValueError(f'Frequency {frequency} must occur once in FREQS')
+                indices.append(matches[0])
+            weights = widths[indices]
+            cycles = 2 * freqs / weights
+        else:
+            weights = np.ones(len(freqs))
+            cycles = np.full(len(freqs), config.MORLET_N_CYCLES)
+        if not np.all(np.isfinite(cycles) & (cycles > 0)):
+            raise ValueError('Morlet cycles must be finite and positive')
+        parameters[name] = (freqs, cycles, weights / weights.sum())
+    return parameters
 
 
 def power(session, config):
-    pass
+    """Linear Morlet power, frequency-averaged per band; no trial averaging."""
+    from mne.time_frequency import morlet, tfr_array_morlet
+    result = _analysis(session)
+    if result.representation != 'voltage' or set(result.bands) != {'broadband'}:
+        raise ValueError('Power requires unbandpassed voltage; omit band-selecting broadband')
+    parameters = _power_parameters(config, result.sfreq)
+    bands, definitions = {}, {}
+    support = 0.0
+    for name, (freqs, cycles, weights) in parameters.items():
+        wavelets = morlet(result.sfreq, freqs, n_cycles=cycles, zero_mean=True)
+        margin = max((len(w) - 1) / (2 * result.sfreq) for w in wavelets)
+        support = max(support, margin)
+        if result.times is not None:
+            lo, hi = config.EPOCH_TMIN, config.EPOCH_TMAX
+            if result.times[0] + margin > lo + 1e-9 or result.times[-1] - margin < hi - 1e-9:
+                raise ValueError(f'{name} needs at least {margin:.4f} s of epoch padding on each side')
+        arrays = result.bands['broadband']
+        batches = [arrays] if result.times is not None else [x[None] for x in arrays]
+        transformed = []
+        for batch in batches:
+            if max(map(len, wavelets)) > batch.shape[-1]:
+                raise ValueError('Recording/epoch is shorter than the Morlet wavelet')
+            # Accumulate one frequency at a time to limit intermediate memory.
+            average = np.zeros(batch.shape, dtype=float)
+            for frequency, n_cycles, weight in zip(freqs, cycles, weights):
+                average += weight * tfr_array_morlet(
+                    batch, result.sfreq, [frequency], n_cycles=n_cycles,
+                    zero_mean=True, use_fft=True, output='power', n_jobs=1, verbose=False)[:, :, 0]
+            transformed.append(average)
+        bands[name] = transformed[0] if result.times is not None else [x[0] for x in transformed]
+        definitions[name] = {'frequencies_hz': freqs.tolist(), 'n_cycles': cycles.tolist(),
+                             'weights': weights.tolist()}
+    metadata = deepcopy(result.metadata)
+    metadata.update(power={'method': 'Morlet', 'zero_mean': True, 'bands': definitions},
+                    analysis_units='uV^2 (wavelet power; not PSD)', wavelet_margin_seconds=support,
+                    power_computed_on_epochs=result.times is not None)
+    return replace(result, bands=bands, representation='power', metadata=metadata)
 
+
+def epoch(session, config):
+    """Extract padded windows within acquisition segments; preserve event indices."""
+    result = _analysis(session)
+    if result.times is not None:
+        raise ValueError('Data are already epoched')
+    lo, hi, padding = config.EPOCH_TMIN, config.EPOCH_TMAX, config.EPOCH_PADDING
+    if lo is None or hi is None or not np.isfinite([lo, hi, padding]).all() or lo >= hi or padding < 0:
+        raise ValueError('Set finite EPOCH_TMIN < EPOCH_TMAX and nonnegative EPOCH_PADDING')
+    first = int(np.floor((lo - padding) * result.sfreq))
+    last = int(np.ceil((hi + padding) * result.sfreq))
+    times = np.arange(first, last + 1) / result.sfreq
+    selected = config.EPOCH_EVENT_IDS
+    if selected is None:
+        selected = list((config.EVENT_ID or {}).values())
+    if not selected:
+        raise ValueError('Set EPOCH_EVENT_IDS or EVENT_ID explicitly')
+    source = result.source
+    source = replace(source, events=deepcopy(source.events))
+    original_ids = {id(event): index for index, event in enumerate(source.events)}
+    source.map_events(config.EVENT_ID)
+    trials, dropped = [], list(result.drop_log)
+    bands = {name: [] for name in result.bands}
+    for event in source.events:
+        index = original_ids[id(event)]
+        if event.code not in selected and event.description not in selected:
+            continue
+        seg = event.segment
+        start, stop = event.sample + first, event.sample + last + 1
+        margin = result.metadata.get('wavelet_margin_seconds', 0) * result.sfreq
+        if seg < 0 or start < margin or stop > source.data[seg].shape[-1] - margin:
+            dropped.append({'trial_id': index, 'reason': 'acquisition_boundary_or_transform_edge'})
+            continue
+        for name, arrays in result.bands.items():
+            bands[name].append(arrays[seg][:, start:stop])
+        trials.append({'trial_id': index, 'description': event.description, 'code': event.code,
+                       'onset': event.onset, 'segment': seg, 'sample': event.sample,
+                       'sample_onset': float(source.segment_onsets[seg] + event.sample / result.sfreq)})
+    if not trials:
+        raise ValueError('No epochs remain after event selection and boundary checks')
+    metadata = deepcopy(result.metadata)
+    metadata['epoch'] = {'tmin': lo, 'tmax': hi, 'padding': padding}
+    return replace(result, bands={name: np.stack(x) for name, x in bands.items()},
+                   times=times, trials=trials, drop_log=dropped, metadata=metadata)
+
+
+def reject_bad_epochs(session, config):
+    """Reject whole padded trials from BAD annotations or explicit review CSVs."""
+    result = _analysis(session)
+    if result.times is None:
+        raise ValueError('reject_bad_epochs requires epoch first')
+    margin = config.ARTIFACT_MARGIN
+    if not np.isfinite(margin) or margin < 0:
+        raise ValueError('ARTIFACT_MARGIN must be nonnegative and finite')
+    intervals = [(e.onset, e.duration, e.description) for e in result.source.events
+                 if e.description.upper().startswith('BAD')]
+    if not result.metadata.get('power_computed_on_epochs', False):
+        margin += result.metadata.get('wavelet_margin_seconds', 0)
+    decisions = {}
+    for field in ('BAD_INTERVALS_CSV', 'BAD_EPOCHS_CSV'):
+        path = getattr(config, field)
+        if path is None:
+            continue
+        with (Path(config.PROJECT_PATH) / path).open(newline='') as stream:
+            for row in csv.DictReader(stream):
+                if field == 'BAD_INTERVALS_CSV':
+                    intervals.append((float(row['onset']), float(row['duration']), row['criterion']))
+                else:
+                    decisions[int(row['trial_id'])] = row['criterion']
+    known = {trial['trial_id'] for trial in result.trials} | {row['trial_id'] for row in result.drop_log}
+    if set(decisions) - known:
+        raise ValueError('BAD_EPOCHS_CSV contains unknown trial IDs')
+    if any(not np.isfinite([onset, duration]).all() or duration < 0 for onset, duration, _ in intervals):
+        raise ValueError('Bad intervals require finite onset and nonnegative duration')
+    keep, dropped = [], list(result.drop_log)
+    for index, trial in enumerate(result.trials):
+        start = trial['sample_onset'] + result.times[0] - margin
+        stop = trial['sample_onset'] + result.times[-1] + margin
+        reasons = [reason for onset, duration, reason in intervals if onset <= stop and onset + duration >= start]
+        if trial['trial_id'] in decisions:
+            reasons.append(decisions[trial['trial_id']])
+        if reasons:
+            dropped.append({'trial_id': trial['trial_id'], 'reason': reasons})
+        else:
+            keep.append(index)
+    if not keep:
+        raise ValueError('All epochs were rejected')
+    metadata = deepcopy(result.metadata)
+    metadata['epoch_rejection'] = {'artifact_margin_seconds': margin, 'intervals': intervals,
+                                   'review_decisions': decisions, 'window': 'padded epoch'}
+    return replace(result, bands={name: x[keep] for name, x in result.bands.items()},
+                   trials=[result.trials[i] for i in keep], drop_log=dropped, metadata=metadata)
+
+
+def crop_normalize(session, config):
+    """Optional per-trial baseline normalization, then remove analysis margins."""
+    result = _analysis(session)
+    if result.times is None:
+        raise ValueError('crop_normalize requires epochs')
+    method = config.NORMALIZATION
+    if method not in (None, 'mean', 'zscore', 'ratio', 'percent', 'db'):
+        raise ValueError('Unknown NORMALIZATION')
+    if result.metadata.get('cropped'):
+        raise ValueError('Epochs have already been cropped/normalized')
+    valid_margin = (result.metadata.get('wavelet_margin_seconds', 0)
+                    if result.metadata.get('power_computed_on_epochs', False) else 0)
+    valid = ((result.times >= result.times[0] + valid_margin - 1e-9) &
+             (result.times <= result.times[-1] - valid_margin + 1e-9))
+    crop = (result.times >= config.EPOCH_TMIN - 1e-9) & (result.times <= config.EPOCH_TMAX + 1e-9)
+    if not crop.any() or np.any(crop & ~valid):
+        raise ValueError('Requested crop includes unsupported transform edges')
+    baseline = None
+    if method:
+        if config.BASELINE is None or len(config.BASELINE) != 2:
+            raise ValueError('Specify BASELINE=(start, end) for normalization')
+        lo, hi = config.BASELINE
+        if not np.isfinite([lo, hi]).all() or lo > hi or lo < result.times[0] + valid_margin or hi > result.times[-1] - valid_margin:
+            raise ValueError('Baseline must lie inside the supported epoch window')
+        baseline = (result.times >= lo - 1e-9) & (result.times <= hi + 1e-9)
+        if baseline.sum() < 2:
+            raise ValueError('Baseline needs at least two samples')
+        if method in ('ratio', 'percent', 'db') and result.representation != 'power':
+            raise ValueError('Ratio, percent, and dB normalization require power')
+    bands = {}
+    for name, x in result.bands.items():
+        y = x
+        if method:
+            mean = x[..., baseline].mean(axis=-1, keepdims=True)
+            if method == 'mean':
+                y = x - mean
+            elif method == 'zscore':
+                std = x[..., baseline].std(axis=-1, keepdims=True)
+                if np.any(std == 0):
+                    raise ValueError('Cannot z-score a constant baseline')
+                y = (x - mean) / std
+            else:
+                if np.any(mean <= 0):
+                    raise ValueError('Power baseline must be positive')
+                y = x / mean
+                if method == 'percent':
+                    y = 100 * (y - 1)
+                elif method == 'db':
+                    if np.any(y <= 0):
+                        raise ValueError('dB requires strictly positive power')
+                    y = 10 * np.log10(y)
+        bands[name] = y[..., crop].copy()
+    metadata = deepcopy(result.metadata)
+    metadata.update(normalization={'method': method, 'baseline': config.BASELINE, 'scope': 'per_trial'},
+                    cropped=True)
+    if method in ('zscore', 'ratio', 'percent', 'db'):
+        metadata['analysis_units'] = {'zscore': 'dimensionless', 'ratio': 'dimensionless', 'percent': '%', 'db': 'dB'}[method]
+    return replace(result, bands=bands, times=result.times[crop], metadata=metadata)
+
+
+remove_bad_channels = remove_bad
+epoching = epoch
 
 def run_preprocess(config, session=None, *, save=True):
-    """Execute the configured steps literally, then save one neural/info pair."""
+    """Execute configured steps in order, then save band archives and shared metadata."""
     handlers = {'preprocess': preprocess, 'gross_channel_removal': gross_channel_removal,
                 'bipolar_reference': bipolar_reference, 'epilepsy_removal': epilepsy_removal,
-                'bad_removal': remove_bad, 'remove_bad': remove_bad}
+                'remove_bad': remove_bad, 'remove_bad_channels': remove_bad_channels,
+                'broadband': broadband, 'power': power, 'epoch': epoch, 'epoching': epoch,
+                'reject_bad_epochs': reject_bad_epochs, 'crop_normalize': crop_normalize}
     steps = list(config.preproc_pipeline)
     for step in steps:
         if step not in handlers:
-            raise ValueError(f'Unknown or unfinished step {step!r}; broadband and power are not implemented')
+            raise ValueError(f'Unknown preprocessing step {step!r}')
+    continuous = {'preprocess', 'gross_channel_removal', 'bipolar_reference', 'epilepsy_removal', 'remove_bad', 'remove_bad_channels'}
+    analysis_started = False
+    for index, step in enumerate(steps):
+        if analysis_started and step in continuous:
+            raise ValueError(f'{step} must precede broadband, power, and epoch')
+        analysis_started |= step not in continuous
+        if step == 'crop_normalize' and index != len(steps) - 1:
+            raise ValueError('crop_normalize must be the final step')
+    if any(step in steps for step in ('epoch', 'epoching')) and steps[-1] != 'crop_normalize':
+        raise ValueError('Epoched pipelines must end with crop_normalize')
     if session is None:
         session, config = load_data(config)
     session = attach_coordinates(session, config)

@@ -119,7 +119,7 @@ session, step_outputs = run_preprocess(config)
 ```
 
 The runner loads once and executes `preproc_pipeline` in its exact listed order.
-It saves `neural.npz` and `info.json` under
+It saves neural archives and a shared `info.json` under
 `OUT_PATH/sub-<PARTICIPANT_ID>/ses-<SESSION_ID>/`. BIDS IDs can be inherited;
 NCS requires explicit IDs. A BIDS recording without a session label uses
 `ses-nosession`. One selected recording is processed at a time; multiple runs
@@ -127,7 +127,9 @@ are not automatically merged. Existing final files are never overwritten.
 
 The neural archive contains `segment_000`, `segment_001`, etc., each a
 channels-by-samples array. All continuous segments remain in one archive.
-No epoching, task cropping, normalization, or power calculation occurs.
+For band outputs, archives are named `neural_<band>.npz`. Epoched archives
+contain `epochs` with axes trial × channel × sample. Unfiltered broadband uses
+`neural.npz`. Only selected representations are saved.
 `info.json` contains full per-segment time arrays, FS/native FS, ordered steps,
 filter/resampling parameters, coordinate space and units, channel names/types,
 events and updated indices, exclusions/reasons, review decisions, bipolar
@@ -163,7 +165,7 @@ A4,reviewed_epilepsy
 - `epilepsy_removal`: reads `EPILEPSY_CHANNEL_CSV` containing reviewed decisions
   and writes only `epilepsy_exclusions.csv`. It does not detect epileptiform
   activity automatically. Omit this step when no such review is available.
-- `bad_removal` (also named `remove_bad`): reads `BAD_CHANNEL_CSVS` and CSVs
+- `remove_bad_channels` (also named `remove_bad`): reads `BAD_CHANNEL_CSVS` and CSVs
   produced by preceding review stages, then removes matching channels in memory.
   `EXCLUSION_CRITERIA=None` applies every listed criterion; a list selects only
   matching criteria. LB `name`-only lists are accepted. LB `electrode,label`
@@ -174,7 +176,7 @@ Review stages never save neural data or modify signal arrays. Their CSVs are the
 only extra files beyond the final neural/info pair. Existing review CSVs are not
 overwritten; reuse them through `BAD_CHANNEL_CSVS` and omit the review step.
 
-To remove contacts before referencing, place `bad_removal` before
+To remove contacts before referencing, place `remove_bad_channels` before
 `bipolar_reference` in your list. Pairs require consecutive contact numbers:
 a missing A2 never produces an A1–A3 pair. Coordinates are contact midpoints.
 The sign convention remains **A2 minus A1**, recorded in metadata. If exclusions
@@ -187,22 +189,94 @@ converted to meters. The CSV is attached before preprocessing/referencing.
 Without it, available BIDS coordinates are retained and missing NCS coordinates
 remain unknown.
 
-`broadband()` and `power()` intentionally remain empty. They are excluded from
-the default list, and requesting them raises an explicit error before loading.
-`run_preprocess(..., save=False)` allows in-memory processing without the final
-neural/info write; configured review stages still write their CSVs.
+### Bands, epochs, rejection, and power
 
-## Verification
+For band-limited voltage:
+
+```python
+SIGNAL_BANDS = ['Alpha', 'Low_Beta']  # None retains full voltage
+EPOCH_TMIN = -0.5
+EPOCH_TMAX = 1.0
+EPOCH_PADDING = 0.5
+EVENT_ID = {'stimulus': 1}
+preproc_pipeline = [
+    'preprocess', 'remove_bad_channels', 'bipolar_reference',
+    'broadband', 'epoch', 'reject_bad_epochs', 'crop_normalize',
+]
+```
+
+For power, omit `broadband` and place `power` between `reject_bad_epochs` and
+`crop_normalize`. Select `POWER_BANDS`, or leave it `None` to use `FREQ_BAND`.
+Every stage executes in the configured order. Continuous preprocessing and
+permanent channel exclusions precede analysis stages; `crop_normalize` must
+finish an epoched pipeline. `epoching` is an alias for `epoch`.
+
+`broadband` filters continuous data separately for each selected band using
+zero-phase Butterworth filters. Band edges are the minimum and maximum values
+in `FREQ_BAND_DICT[name]`. With `SIGNAL_BANDS=None`, voltage is unchanged.
+`power` requires full voltage, not already bandpassed signals. It computes
+zero-mean Morlet power and averages frequencies within each band without
+averaging trials. It is wavelet power, not a power spectral density.
+When `FREQS` and `BWIDTH` are supplied, all selected frequencies must occur in
+`FREQS`; cycles are `2 * frequency / bandwidth`, and frequency weights are
+proportional to bandwidth, following the LB implementation. Otherwise,
+`MORLET_N_CYCLES` is used with equal frequency weights. There is no implicit
+logarithm or normalization.
+
+`epoch` uses `EPOCH_EVENT_IDS` (codes or descriptions), or `EVENT_ID` values.
+Windows include both endpoints on the sample grid plus `EPOCH_PADDING` on both
+sides. Events/windows outside an acquired segment are dropped; gaps are never
+bridged. Original zero-based event indices become `trial_id`; retained trials
+are never renumbered. Metadata includes original and sample-aligned onsets,
+retained IDs, and reasons for dropped trials.
+
+Morlet power after epoching requires sufficient padding for the full wavelet
+support: approximately `5 * n_cycles / (2*pi*frequency)` seconds on each side.
+The implementation checks the actual sampled wavelet length and fails if
+padding is insufficient. Low frequencies can require several seconds.
+Continuous power is also supported; subsequent epoch extraction excludes
+wavelet-contaminated recording edges.
+
+`reject_bad_epochs` removes whole padded trials overlapping annotations whose
+description begins with `BAD` (case-insensitive), or either optional CSV:
+
+- `BAD_INTERVALS_CSV`: `onset,duration,criterion`, in seconds from the first
+  acquired sample, including elapsed acquisition gaps.
+- `BAD_EPOCHS_CSV`: `trial_id,criterion`, using original event indices.
+
+No seizure detector is assumed. Rejection never removes channels.
+`ARTIFACT_MARGIN` expands the interval used for rejection to account for spread
+from earlier continuous filtering. This margin is study-specific; it is not
+automatically estimated for IIR filters. Filtering is channel-wise, but bipolar
+referencing combines two contacts. Removing a trial cannot reverse artifact
+spread into neighboring times. Acquisition-edge IIR transients likewise require
+appropriate analysis margins/review.
+
+`crop_normalize` optionally applies per-trial, per-channel baseline normalization
+before cropping to `EPOCH_TMIN:EPOCH_TMAX`. Set `BASELINE=(start, end)` and
+`NORMALIZATION` to `mean` (subtract baseline mean), `zscore` (subtract mean and
+divide by population standard deviation), `ratio`, `percent`, or `db`.
+The last three require power: respectively `P/mean(P_baseline)`,
+`100*(P/mean(P_baseline)-1)`, and `10*log10(P/mean(P_baseline))`.
+`None` only crops. Unsupported baseline windows and zero denominators fail
+explicitly. Baseline samples can be outside the final crop but must lie inside
+the valid transform window.
+
+The runner returns an `AnalysisData` object after an analysis stage, with
+`bands`, `times`, `trials`, `drop_log`, `metadata`, and the originating `source`
+Session. Shared metadata records band definitions, power settings, baseline,
+representation, units, trial identities, and output shapes. Continuous-only
+pipelines retain the original Session return type.
+
+Run synthetic analysis checks with:
 
 ```sh
-python -m pip install -r requirements-test.txt
 python -m unittest discover -s tests -v
 ```
 
-Tests use synthetic BrainVision/BIDS and NCS/NEV files and known signals. They
-cover loader equivalence, calibration, gaps, partial records, event remapping,
-notch attenuation, CSV exclusions, bipolar gaps/midpoints, and output round trips.
-Real recordings and interactive plotting still require practical validation.
+`run_preprocess(..., save=False)` allows in-memory processing without the final
+neural/info write; configured review stages still write their CSVs.
+
 
 References:
 - [MNE-BIDS reader](https://mne.tools/mne-bids/stable/generated/mne_bids.read_raw_bids.html)

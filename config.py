@@ -30,11 +30,28 @@ BWIDTH = []
 
 # Preproc pipline
 preproc_pipeline = [
-        'preprocess',
-        'gross_channel_removal',
-        'bipolar_reference',
-        'epilepsy_removal', 
-        'bad_removal']  # broadband/power remain unimplemented
+    'preprocess',
+    'remove_bad_channels',
+    'bipolar_reference',
+    'broadband',  # Voltage: None or selected SIGNAL_BANDS
+    'epoch',
+    'reject_bad_epochs',
+    'crop_normalize',
+]
+# For power: omit broadband and insert power after reject_bad_epochs.
+# Optional channel-review stages must precede remove_bad_channels.
+SIGNAL_BANDS = None  # None: full voltage; otherwise names in FREQ_BAND_DICT
+POWER_BANDS = None  # None: all FREQ_BAND; otherwise selected names
+MORLET_N_CYCLES = 7.0  # If FREQS/BWIDTH supplied: n_cycles = 2*f/BWIDTH
+EPOCH_TMIN = None  # Required analysis window relative to the event, seconds
+EPOCH_TMAX = None
+EPOCH_PADDING = 0.0  # Increase for power: at least 5*n_cycles/(2*pi*f)
+EPOCH_EVENT_IDS = None  # Codes or descriptions; None uses EVENT_ID values
+BAD_INTERVALS_CSV = None  # onset,duration,criterion; seconds from first sample
+BAD_EPOCHS_CSV = None  # trial_id,criterion; zero-based original event indices
+ARTIFACT_MARGIN = 0.0  # Additional rejection margin for filtering spread, seconds
+NORMALIZATION = None  # None, mean, zscore, ratio, percent, db (last 3: power only)
+BASELINE = None  # (start, end), seconds; normalization per retained trial
 
 # Component colormaps
 cmap_pc0 = LinearSegmentedColormap.from_list("pc0_blue", ["#FFFFFF", "#77ABC8"])

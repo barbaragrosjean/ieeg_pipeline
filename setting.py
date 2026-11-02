@@ -65,6 +65,35 @@ class ProjectConfig:
     COORDINATE_UNITS: str = 'm'
     GROSS_REVIEW_MODE: str = 'interactive'
     EPILEPSY_CHANNEL_CSV: str | Path | None = None
+    SIGNAL_BANDS: list | None = None
+    POWER_BANDS: list | None = None
+    MORLET_N_CYCLES: float = 7.0
+    EPOCH_TMIN: float | None = None
+    EPOCH_TMAX: float | None = None
+    EPOCH_PADDING: float = 0.0
+    EPOCH_EVENT_IDS: list | None = None
+    BAD_INTERVALS_CSV: str | None = None
+    BAD_EPOCHS_CSV: str | None = None
+    ARTIFACT_MARGIN: float = 0.0
+    BASELINE: tuple | None = None
+    NORMALIZATION: str | None = None
+
+
+@dataclass
+class AnalysisData:
+    """Band arrays: continuous lists, or trials × channels × time after epoching."""
+    source: Any
+    bands: dict
+    representation: str = 'voltage'
+    times: Any = None
+    trials: list = field(default_factory=list)
+    drop_log: list = field(default_factory=list)
+    metadata: dict = field(default_factory=dict)
+
+    @property
+    def sfreq(self):
+        return self.source.sfreq
+
 
 def load_config(path: str | Path = config_path) -> ProjectConfig:
     source = Path(path).expanduser().resolve(strict=True)
@@ -514,6 +543,8 @@ def save_data(session, config):
     import json
     import os
     import tempfile
+    if isinstance(session, AnalysisData):
+        return _save_analysis(session, config)
     destination = output_directory(session, config)
     neural, info = destination / 'neural.npz', destination / 'info.json'
     if neural.exists() or info.exists():
@@ -533,3 +564,49 @@ def save_data(session, config):
             neural.unlink()
             raise
     return neural, info
+
+
+def _save_analysis(result, config):
+    """Publish one array archive per band and a shared metadata file exclusively."""
+    import json
+    import os
+    import re
+    import tempfile
+    from dataclasses import replace
+    destination = output_directory(result.source, config)
+    metadata = get_info(replace(result.source, metadata=result.metadata), config)
+    metadata.update(schema_version=2, representation=result.representation,
+                    units=result.metadata.get('analysis_units', result.source.units),
+                    trials=result.trials, dropped_trials=result.drop_log)
+    if result.times is not None:
+        metadata['source_segments'] = metadata.pop('segments')
+        metadata.update(array_axes=['trial', 'channel', 'sample'],
+                        time_reference='event (nearest acquired sample)', time=result.times.tolist())
+    archives = {}
+    for band, arrays in result.bands.items():
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', band):
+            raise ValueError(f'Unsafe band name: {band!r}')
+        filename = 'neural.npz' if band == 'broadband' else f'neural_{band}.npz'
+        archives[filename] = ({'epochs': arrays} if result.times is not None else
+                             {f'segment_{i:03d}': x for i, x in enumerate(arrays)})
+    metadata['outputs'] = {name: {key: list(x.shape) for key, x in arrays.items()}
+                           for name, arrays in archives.items()}
+    names = [*archives, 'info.json']
+    if any((destination / name).exists() for name in names):
+        raise FileExistsError(f'Output already exists in {destination}')
+    destination.mkdir(parents=True, exist_ok=True)
+    created = []
+    with tempfile.TemporaryDirectory(prefix='.saving-', dir=destination) as tmp:
+        tmp = Path(tmp)
+        for name, arrays in archives.items():
+            np.savez(tmp / name, **arrays)
+        (tmp / 'info.json').write_text(json.dumps(_json_value(metadata), allow_nan=False, indent=2))
+        try:
+            for name in names:
+                os.link(tmp / name, destination / name)
+                created.append(destination / name)
+        except Exception:
+            for path in created:
+                path.unlink()
+            raise
+    return created
