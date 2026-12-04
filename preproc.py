@@ -67,26 +67,46 @@ def bipolar_reference(session, config):
                    channel_types=[session.channel_types[left] for left, _ in pairs],
                    channel_positions=positions, decision_csv=None), mapping, unpaired
 
-def variance_outliers(data, threshold):
-    """Return variance, z scores, and proposal mask across continuous segments.
+def _variance_scores(variance):
+    """MATLAB zscore(abs(values - median(values))), using sample SD."""
+    def distance_z(values):
+        distances = np.abs(values - np.median(values))
+        sd = distances.std(ddof=1) if len(values) > 1 else 0.0
+        return ((distances - distances.mean()) / sd if sd > 0
+                else np.zeros_like(values))
 
-    v_i = sample variance of channel i over all acquired samples;
-    d_i = |v_i - median(v)|; z_i = (d_i - mean(d)) / std(d, ddof=1).
-    Propose |z_i| > threshold. This is MATLAB's sample-SD convention and is
-    not a robust MAD score. Proposals do not establish an artifact etiology.
+    z = distance_z(variance)
+    inverse_z = np.zeros_like(variance)
+    positive = variance > 0
+    if positive.any():
+        # A common scale leaves z scores unchanged and avoids overflow in 1/v.
+        inverse = variance[positive].min() / variance[positive]
+        inverse_z[positive] = distance_z(inverse)
+    return z, inverse_z
+
+def variance_outliers(data, threshold):
+    """MATLAB variance-distance rule plus its inverse-variance extension.
+
+    Pool acquired samples across segments, using var(data, 0, 2)'s N-1
+    denominator. Flag abs(zscore(abs(v - median(v)))) > threshold, and the
+    same rule on 1/v for positive variances. Zero variance is always proposed.
+    This is an outlier-score threshold, not a percentile or a Gaussian test.
     """
-    if not np.isfinite(threshold) or threshold <= 0:
-        raise ValueError('Variance threshold must be positive and finite')
+    if threshold is None or not np.isfinite(threshold) or threshold <= 0:
+        raise ValueError('VARIANCE_Z_THRESHOLD must be positive and finite')
     total = sum(x.shape[1] for x in data)
     if total < 2 or not data or data[0].shape[0] == 0:
         raise ValueError('At least one channel and two samples are required')
+    if any(not np.isfinite(x).all() for x in data):
+        raise ValueError('Channel variance requires finite samples')
     mean = sum(x.mean(axis=1) * x.shape[1] for x in data) / total
     variance = sum(x.var(axis=1) * x.shape[1]
                    + x.shape[1] * (x.mean(axis=1) - mean)**2 for x in data) / (total - 1)
-    distances = np.abs(variance - np.median(variance))
-    sd = distances.std(ddof=1) if len(distances) > 1 else 0.0
-    z = (distances - distances.mean()) / sd if sd > 0 else np.zeros_like(distances)
-    return variance, z, np.abs(z) > threshold
+    if not np.isfinite(variance).all():
+        raise ValueError('Channel variance is nonfinite')
+    z, inverse_z = _variance_scores(variance)
+    mask = (np.abs(z) > threshold) | (np.abs(inverse_z) > threshold) | (variance == 0)
+    return variance, z, mask
 
 def preprocess(session, config):
     """GMNUM segment-wise detrend, demean, Butterworth filtering, then resample."""
@@ -95,21 +115,22 @@ def preprocess(session, config):
     order, high = config.FILTER_ORDER, config.HIGH_PASS_HZ
     if isinstance(order, bool) or not isinstance(order, int) or order < 1:
         raise ValueError('FILTER_ORDER must be a positive integer')
-    if high is None or not np.isfinite(high) or not 0 < high < fs / 2:
+    if high is not None and (not np.isfinite(high) or not 0 < high < fs / 2):
         raise ValueError('HIGH_PASS_HZ must be positive and below input Nyquist')
     centers = config.NOTCH_HZ
     centers = [] if centers is None else ([centers] if np.isscalar(centers) else list(centers))
     width = config.NOTCH_WIDTH_HZ
     if centers and (width is None or not np.isfinite(width) or width <= 0):
         raise ValueError('Specify a positive NOTCH_WIDTH_HZ')
-    filters = [signal.butter(order, high, btype='highpass', fs=fs, output='sos')]
+    filters = ([] if high is None else
+               [signal.butter(order, high, btype='highpass', fs=fs, output='sos')])
     for center in centers:
         if not np.isfinite(center) or not 0 < center - width / 2 < center + width / 2 < fs / 2:
             raise ValueError(f'Notch band around {center} Hz is outside input Nyquist')
         filters.append(signal.butter(order, [center - width / 2, center + width / 2],
                                      btype='bandstop', fs=fs, output='sos'))
     target = fs if config.FS_out is None else float(config.FS_out)
-    if not np.isfinite(target) or target <= 2 * high:
+    if not np.isfinite(target) or target <= 2 * (high or 0):
         raise ValueError('FS_out must be finite and above twice HIGH_PASS_HZ')
     ratio = (Fraction(str(target)) / Fraction(str(fs))).limit_denominator(10000)
     actual_rate = fs * ratio.numerator / ratio.denominator
@@ -199,28 +220,56 @@ def _review_channel(session, index, criterion):
         plt.close(figure)
 
 def gross_channel_removal(session, config):
-    """Export confirmed GMNUM variance/exact-zero exclusions; never alter signals."""
+    """Review iterative MATLAB/inverse-variance proposals and export a CSV.
+
+    Statistics are recomputed on retained channels after confirmed exclusions.
+    Signals remain unchanged here; remove_bad applies the exported decisions.
+    """
     path = output_directory(session, config) / 'gross_exclusions.csv'
     if path.exists():
         raise FileExistsError(f'{path} exists; reuse it via BAD_CHANNEL_CSVS instead of repeating review')
     threshold = config.VARIANCE_Z_THRESHOLD
-    if threshold is None:
-        raise ValueError('Set VARIANCE_Z_THRESHOLD before gross-channel review')
-    variance, z, mask = variance_outliers(session.data, threshold)
-    flat = np.logical_and.reduce([np.all(data == 0, axis=1) for data in session.data])
+    variance, _, _ = variance_outliers(session.data, threshold)
     mode = getattr(config, 'GROSS_REVIEW_MODE', 'interactive')
     if mode not in ('interactive', 'automatic'):
         raise ValueError('GROSS_REVIEW_MODE must be interactive or automatic')
+    retained = np.ones(len(variance), dtype=bool)
     rows, decisions = [], []
-    for index in np.flatnonzero(mask | flat):
-        reason = 'exact_zero' if flat[index] else 'variance_outlier'
-        excluded = mode == 'automatic' or _review_channel(session, index, reason)
-        decisions.append({'name': session.channel_names[index], 'criterion': reason,
-                          'excluded': excluded, 'variance_uv2': float(variance[index]), 'z': float(z[index])})
-        if excluded:
-            rows.append({'name': session.channel_names[index], 'criterion': reason})
+    iteration = 0
+    while retained.any():
+        iteration += 1
+        indices = np.flatnonzero(retained)
+        z, inverse_z = _variance_scores(variance[indices])
+        mask = ((np.abs(z) > threshold) | (np.abs(inverse_z) > threshold)
+                | (variance[indices] == 0))
+        removed = []
+        for local in np.flatnonzero(mask):
+            index = indices[local]
+            reason = ('zero_variance' if variance[index] == 0 else
+                      'variance_outlier' if abs(z[local]) > threshold else 'inverse_variance_outlier')
+            excluded = mode == 'automatic' or _review_channel(session, index, reason)
+            decisions.append({'name': session.channel_names[index], 'criterion': reason,
+                              'excluded': excluded, 'variance_uv2': float(variance[index]),
+                              'z': float(z[local]), 'inverse_z': float(inverse_z[local]),
+                              'iteration': iteration})
+            if excluded:
+                removed.append(index)
+                rows.append({'name': session.channel_names[index], 'criterion': reason})
+        if not removed:
+            break
+        if len(removed) == len(indices):
+            raise ValueError('Gross-channel decisions would exclude every channel; CSV not written')
+        retained[removed] = False
+        if mode == 'interactive':
+            while True:
+                answer = input('Recompute outliers on retained channels? [y/n]: ').strip().lower()
+                if answer in ('y', 'n'):
+                    break
+            if answer == 'n':
+                break
     _write_exclusions(path, rows)
-    return {'csv': path, 'decisions': decisions, 'mode': mode, 'threshold': threshold}
+    return {'csv': path, 'decisions': decisions, 'mode': mode, 'threshold': threshold,
+            'method': 'matlab_variance_distance_and_inverse_variance', 'iterations': iteration}
 
 def epilepsy_removal(session, config):
     """Export supplied epilepsy-channel decisions; this is not an IED detector."""
@@ -242,6 +291,8 @@ def remove_bad(session, config, path_to_csv=None):
     paths = ([path_to_csv] if path_to_csv is not None else
              list(getattr(config, 'BAD_CHANNEL_CSVS', []) or [])
              + list(session.metadata.get('exclusion_csvs', [])))
+    if not paths:
+        raise FileNotFoundError('No bad-channel CSV supplied or created by a review step')
     rows = []
     for path in dict.fromkeys(map(str, paths)):
         resolved = Path(config.PROJECT_PATH) / path
@@ -525,7 +576,7 @@ def run_preprocess(config, session=None, *, save=True):
     """Execute configured steps in order, then save band archives and shared metadata."""
     handlers = {'preprocess': preprocess, 'gross_channel_removal': gross_channel_removal,
                 'bipolar_reference': bipolar_reference, 'epilepsy_removal': epilepsy_removal,
-                'remove_bad': remove_bad,
+                'remove_bad': remove_bad, 'remove_bad_channels': remove_bad,
                 'broadband': broadband, 'power': power, 'epoch': epoch,
                 'reject_bad_epochs': reject_bad_epochs, 'crop_normalize': crop_normalize}
     steps = list(config.preproc_pipeline)

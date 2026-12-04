@@ -155,7 +155,7 @@ NOTCH_HZ = []  # e.g. [50, 100, 150]; no notch filtering when empty
 NOTCH_WIDTH_HZ = None
 FILTER_ORDER = 4
 
-VARIANCE_Z_THRESHOLD = None  # Set before gross-channel review
+VARIANCE_Z_THRESHOLD = 2.33  # MATLAB distance z score; also applied to inverse variance
 
 # Output identity: NCS requires explicit labels; BIDS labels can be inferred.
 PARTICIPANT_ID = None
@@ -169,3 +169,39 @@ EPILEPSY_CHANNEL_CSV = None  # Reviewed decisions; no epilepsy detector is assum
 ELECTRODES_CSV = None
 COORDINATE_SPACE = None  # Must be supplied when ELECTRODES_CSV is used
 COORDINATE_UNITS = 'm'  # 'm', 'cm', or 'mm'
+
+# Microwires: original calibrated voltage, no automatic channel removal.
+# prepare_micro.py selects files from CHANNEL_INVENTORY_CSV for each seizure.
+MICRO = {
+    'inventory_type': 'microwire',
+    'data_path': None,  # None uses DATA_PATH
+    'files': [],  # Explicit NCS paths; populated per recording by prepare_micro.py
+    'channel_map': {},
+    'expected_sfreq': None,  # Read native rate from each NCS header
+    'lfp_workflow': ['assess_micro_quality', 'annotate_micro_artifacts',
+                     'reference_micro', 'filter_lfp', 'remove_micro_line_noise',
+                     'resample_lfp', 'report_micro_preprocessing'],
+    'spike_workflow': ['assess_micro_quality', 'annotate_micro_artifacts',
+                       'filter_spike_band', 'reference_micro',
+                       'report_micro_preprocessing'],
+    # Optional remove_bads step: after review, before filtering/referencing.
+    'reference': 'acquisition',  # acquisition, median, average
+    'reference_groups': [],  # [{'channels': ['LA1', 'LA2'], 'references': ['LA1', 'LA2']}]
+    'filter_order': 4,
+    'lfp_high_pass_hz': 0.5,  # None preserves slow shifts
+    'lfp_low_pass_hz': 200.,
+    'lfp_sfreq': 1000.,  # None retains native rate; anti-aliasing always applied
+    'spike_high_pass_hz': 300.,
+    'spike_low_pass_hz': 6000.,
+    'notch_hz': [],
+    'notch_width_hz': 2.,
+    'review_all': True,
+    'flat_fraction': 0.5,
+    'rail_fraction': 0.01,  # Possible clipping flag, not proven saturation
+    'noise_mad_uv': None,  # Optional flag only; amplitude can be physiological
+    'figure_size': (13, 5),
+    'chunk_samples': 100000,  # Reference subtraction working block
+    'preview_points': 200000,  # Display only; processing uses every sample
+    'report_seconds': 10.,  # First-channel before/after preview
+    'review_window_s': 10.,
+}

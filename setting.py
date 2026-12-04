@@ -49,7 +49,7 @@ class ProjectConfig:
     NOTCH_HZ: list[float] | float | None
     NOTCH_WIDTH_HZ: float | None
     FILTER_ORDER: int | None
-    VARIANCE_Z_THRESHOLD: float | None
+    VARIANCE_Z_THRESHOLD: float = 2.33
     DATA_PATH: str | Path | None = None
     BIDS_ENTITIES: dict = field(default_factory=dict)
     NCS_FILES: list = field(default_factory=list)
@@ -65,6 +65,7 @@ class ProjectConfig:
     COORDINATE_UNITS: str = 'm'
     GROSS_REVIEW_MODE: str = 'interactive'
     EPILEPSY_CHANNEL_CSV: str | Path | None = None
+    MICRO: dict = field(default_factory=dict)
     SIGNAL_BANDS: list | None = None
     POWER_BANDS: list | None = None
     MORLET_N_CYCLES: float = 7.0
@@ -375,6 +376,20 @@ def load_ncs(config):
             chunk = reader.get_analogsignal_chunk(0, index, stream_index=0)
             scaled = reader.rescale_signal_raw_to_float(chunk, dtype='float64', stream_index=0)
             segments.append(scaled[:, 0] * factor)
+        # Neo versions can split ATLAS records on 1-us clock quantization.
+        # Join only adjacent segments within timestamp resolution; retain gaps
+        # larger than 1 us. Compare original endpoints, not cumulative lengths.
+        groups, merged_starts = [], []
+        previous_end = None
+        for start, segment in zip(this_starts, segments):
+            if previous_end is not None and abs(start - previous_end) <= 1:
+                groups[-1].append(segment)
+            else:
+                groups.append([segment])
+                merged_starts.append(start)
+            previous_end = start + round(len(segment) / this_rate * 1e6)
+        segments = [np.concatenate(group) if len(group) > 1 else group[0] for group in groups]
+        this_starts = merged_starts
         this_sizes = [len(segment) for segment in segments]
         if starts is None:
             starts, rate, sizes = np.array(this_starts, dtype=np.int64), this_rate, this_sizes
@@ -405,7 +420,8 @@ def load_ncs(config):
         source_files=[str(path) for path in files + event_files], headers=headers,
         metadata={'format': 'ncs', 'channel_source_files': dict(zip(names, map(str, files))),
                   'polarity': 'Neo header-calibrated; InputInverted corrected',
-                  'coordinate_units': 'm', 'coordinate_frame': None})
+                  'coordinate_units': 'm', 'coordinate_frame': None,
+                  'timestamp_resolution_tolerance_us': 1})
     session.map_events(getattr(config, 'EVENT_ID', None))
     return session, config
 
@@ -507,7 +523,10 @@ def get_info(session, config):
                          'start_seconds': float(onset), 'acquisition_duration_seconds': duration,
                          'source_start_us': int(session.segment_start_us[i]),
                          'run': session.metadata.get('run'),
-                         'time': (onset + np.arange(data.shape[1]) / session.sfreq).tolist()})
+                         # Microwires can contain hundreds of millions of samples.
+                         # Reconstruct their time grid from start_seconds, FS and shape.
+                         'time': (None if session.metadata.get('micro_branch') else
+                                  (onset + np.arange(data.shape[1]) / session.sfreq).tolist())})
     info = {
         'schema_version': 1, 'participant': subject, 'session': visit,
         'FS': session.sfreq, 'native_FS': session.native_sfreq, 'units': session.units,
